@@ -20,7 +20,9 @@ from scrape_all import (
     parse_osm_elements, CHAIN_PATTERNS,
 )
 import datetime
+import http.client
 import re
+import urllib.error
 
 
 # ----- reverse_geocode_missing -----
@@ -177,6 +179,107 @@ def test_missing_snapshot_means_no_enrichment(tmp_path, monkeypatch):
     assert scrape_all.fetch_salvos_uplister(tmp_path / 'none.json', _NOW) == {}
 
 
+# ----- Salvos roster snapshot fallback -----
+# A week-long GraphQL 503 used to crash the whole run, so every source went stale.
+
+_ROSTER = [{'id': 'abc', 'name': 'Geelong, VIC', 'slug': 'geelong-vic', 'street': '1 Moorabool St',
+            'city': 'GEELONG', 'state': 'VIC', 'postcode': '3220', 'phone': ''}]
+
+
+def _raises(exc):
+    def f():
+        raise exc
+    return f
+
+
+def _http(code, msg=''):
+    return urllib.error.HTTPError('https://x/graphql/', code, msg, {}, None)
+
+
+def _http_503():
+    return _http(503, 'Service Unavailable: Back-end server is at capacity')
+
+
+def test_roster_success_refreshes_the_snapshot(tmp_path):
+    snap = tmp_path / 'roster.json'
+    assert scrape_all.fetch_salvos_roster(snap, _NOW, lambda: _ROSTER) == _ROSTER
+    blob = json.loads(snap.read_text(encoding='utf-8'))
+    assert blob['records'] == _ROSTER and blob['fetched_at'].startswith('2026-10-20')
+
+
+@pytest.mark.parametrize('exc', [_http_503(), _http(429), TimeoutError('timed out'),
+                                 urllib.error.URLError('Name or service not known'),
+                                 ConnectionResetError('reset'),
+                                 http.client.IncompleteRead(b'')])
+def test_roster_outage_falls_back_to_a_fresh_snapshot(tmp_path, exc):
+    snap = tmp_path / 'roster.json'
+    scrape_all.save_salvos_roster(_ROSTER, snap, _NOW - datetime.timedelta(days=15))
+    assert scrape_all.fetch_salvos_roster(snap, _NOW, _raises(exc)) == _ROSTER
+    assert json.loads(snap.read_text(encoding='utf-8'))['fetched_at'].startswith('2026-10-05')
+
+
+def test_roster_schema_change_still_fails_the_run(tmp_path):
+    snap = tmp_path / 'roster.json'
+    scrape_all.save_salvos_roster(_ROSTER, snap, _NOW)
+    with pytest.raises(RuntimeError, match='GraphQL errors'):
+        scrape_all.fetch_salvos_roster(snap, _NOW, _raises(RuntimeError('Salvos GraphQL errors: []')))
+
+
+@pytest.mark.parametrize('code', [400, 403, 404])
+def test_roster_client_error_still_fails_the_run(tmp_path, code):
+    """Saleor answers a query for a removed field with a 400, not a 200 with errors."""
+    snap = tmp_path / 'roster.json'
+    scrape_all.save_salvos_roster(_ROSTER, snap, _NOW)
+    with pytest.raises(urllib.error.HTTPError):
+        scrape_all.fetch_salvos_roster(snap, _NOW, _raises(_http(code)))
+
+
+def test_roster_snapshot_past_the_age_cap_fails_the_run(tmp_path):
+    snap = tmp_path / 'roster.json'
+    old = _NOW - datetime.timedelta(days=scrape_all.SALVOS_ROSTER_MAX_SNAPSHOT_DAYS + 1)
+    scrape_all.save_salvos_roster(_ROSTER, snap, old)
+    with pytest.raises(RuntimeError, match='snapshot is 91d old'):
+        scrape_all.fetch_salvos_roster(snap, _NOW, _raises(_http_503()))
+
+
+def test_roster_snapshot_at_the_age_cap_is_still_used(tmp_path):
+    snap = tmp_path / 'roster.json'
+    edge = _NOW - datetime.timedelta(days=scrape_all.SALVOS_ROSTER_MAX_SNAPSHOT_DAYS)
+    scrape_all.save_salvos_roster(_ROSTER, snap, edge)
+    assert scrape_all.fetch_salvos_roster(snap, _NOW, _raises(_http_503())) == _ROSTER
+
+
+def test_roster_outage_with_no_snapshot_fails_the_run(tmp_path):
+    with pytest.raises(FileNotFoundError):
+        scrape_all.fetch_salvos_roster(tmp_path / 'none.json', _NOW, _raises(_http_503()))
+
+
+def test_main_reads_salvos_through_the_fallback(monkeypatch):
+    # The raising stub is what fails this test if main() calls the fetch directly.
+    def outage():
+        raise _http_503()
+    got = {}
+    monkeypatch.setattr(scrape_all, 'fetch_salvos_addresses', outage)
+    monkeypatch.setattr(scrape_all, 'fetch_salvos_roster', lambda: _ROSTER)
+    monkeypatch.setattr(scrape_all, 'geocode_salvos', lambda recs, *a: got.setdefault('recs', recs) and [])
+    for name in ('scrape_vinnies', 'scrape_redcross', 'fetch_osm'):
+        monkeypatch.setattr(scrape_all, name, lambda: [])
+    monkeypatch.setattr(scrape_all, 'fetch_salvos_uplister', lambda: {})
+    monkeypatch.setattr(scrape_all, 'assert_quality', lambda *a: None)
+    monkeypatch.setattr(scrape_all, 'reverse_geocode_missing', lambda shops, *a: shops)
+    monkeypatch.setattr(scrape_all, 'rebuild_html', lambda compact: None)
+    scrape_all.main()
+    assert got['recs'] == _ROSTER
+
+
+def test_committed_roster_snapshot_matches_the_fetch_shape():
+    blob = json.loads(scrape_all.SALVOS_ROSTER_SNAPSHOT.read_text(encoding='utf-8'))
+    datetime.datetime.fromisoformat(blob['fetched_at'])
+    keys = {'id', 'name', 'slug', 'street', 'city', 'state', 'postcode', 'phone'}
+    assert len(blob['records']) >= MIN_COUNTS['salvos']
+    assert all(set(r) == keys for r in blob['records'])
+
+
 # ----- uplister_hours -----
 # The Salvos GraphQL type has no hours field at all, which is why only 9% of Salvos
 # shops had hours before this feed was joined in.
@@ -320,7 +423,10 @@ def test_osm_verdict_reason_names_the_numbers():
 # Rejecting stale mirrors means a transient 504 on the healthy one now fails the whole
 # weekly run. These cover which failures earn a second pass and which don't.
 
-FRESH = '2026-10-12T02:40:45Z'
+# Relative, because fetch_osm judges age against the real clock: a fixed date went
+# stale 14 days after it was written and failed these tests from 2026-10-26.
+FRESH = (datetime.datetime.now(datetime.timezone.utc)
+         - datetime.timedelta(hours=2)).strftime('%Y-%m-%dT%H:%M:%SZ')
 
 
 class _Resp:

@@ -4,7 +4,8 @@ Designed to run in GitHub Actions weekly. Everything is idempotent — only comm
 the resulting HTML actually changes. Salvos geocoding is cached in data/salvos_geocoded.json
 to avoid hammering Nominatim on every run.
 """
-import datetime, json, math, pathlib, re, sys, time, urllib.parse, urllib.request
+import datetime, http.client, json, math, pathlib, re, sys, time
+import urllib.error, urllib.parse, urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import requests
 
@@ -248,7 +249,9 @@ def uplister_hours(opening_hours):
 UPLISTER_SNAPSHOT = DATA / 'salvos_uplister.json'
 # Hours and closures drift slowly, but a snapshot left to rot would quietly publish
 # shops that have since shut. Past this age the guard fails and files an issue.
-UPLISTER_MAX_SNAPSHOT_DAYS = 60
+# Raised from 60 on 2026-12-14: since ~10-30 a Vercel checkpoint blocks the feed from
+# home too, so the snapshot can't be refreshed and expiry would block every source.
+UPLISTER_MAX_SNAPSHOT_DAYS = 120
 
 
 def fetch_salvos_uplister(snapshot=UPLISTER_SNAPSHOT, now=None):
@@ -333,6 +336,50 @@ def _num(x):
         return float(str(x).strip().rstrip(',').strip())
     except (TypeError, ValueError):
         return None
+
+
+SALVOS_ROSTER_SNAPSHOT = DATA / 'salvos_roster.json'
+SALVOS_ROSTER_MAX_SNAPSHOT_DAYS = 90
+
+
+def fetch_salvos_roster(snapshot=SALVOS_ROSTER_SNAPSHOT, now=None, fetch=None):
+    """The GraphQL warehouse list, falling back to the last good copy on an outage.
+
+    From 2026-12-06 the API 503'd every caller for over a week, and with no fallback
+    that one outage left Vinnies, Red Cross and OSM stale too. Only outages fall back:
+    a schema change still raises, since drift must fail loudly. That includes a 4xx,
+    which is how graphene-based servers like Saleor answer a query for a removed field.
+    """
+    try:
+        out = (fetch or fetch_salvos_addresses)()
+    except urllib.error.HTTPError as e:
+        if e.code < 500 and e.code != 429:
+            raise
+        print(f'  Salvos GraphQL failed ({e}); trying snapshot', flush=True)
+        return load_salvos_roster(snapshot, now)
+    except (OSError, http.client.HTTPException) as e:
+        print(f'  Salvos GraphQL failed ({e}); trying snapshot', flush=True)
+        return load_salvos_roster(snapshot, now)
+    save_salvos_roster(out, snapshot, now)
+    return out
+
+
+def save_salvos_roster(records, snapshot=SALVOS_ROSTER_SNAPSHOT, now=None):
+    fetched = (now or datetime.datetime.now(datetime.timezone.utc)).isoformat(timespec='seconds')
+    snapshot.write_text(json.dumps({'fetched_at': fetched, 'records': records},
+                                   ensure_ascii=False, indent=0), encoding='utf-8')
+
+
+def load_salvos_roster(snapshot=SALVOS_ROSTER_SNAPSHOT, now=None):
+    blob = json.loads(snapshot.read_text(encoding='utf-8'))
+    fetched = datetime.datetime.fromisoformat(blob['fetched_at'])
+    age = ((now or datetime.datetime.now(datetime.timezone.utc)) - fetched).days
+    if age > SALVOS_ROSTER_MAX_SNAPSHOT_DAYS:
+        raise RuntimeError(f'Salvos GraphQL is down and the roster snapshot is {age}d old '
+                           f'(max {SALVOS_ROSTER_MAX_SNAPSHOT_DAYS})')
+    print(f'::warning::Salvos GraphQL down; using {age}d-old roster snapshot '
+          f'({len(blob["records"])} records)', flush=True)
+    return blob['records']
 
 
 def fetch_salvos_addresses():
@@ -1044,7 +1091,7 @@ def rebuild_html(compact):
 def main():
     vinnies = scrape_vinnies()
     redcross = scrape_redcross()
-    salvos_addrs = fetch_salvos_addresses()
+    salvos_addrs = fetch_salvos_roster()
     salvos = geocode_salvos(salvos_addrs, DATA / 'salvos_geocoded.json',
                             fetch_salvos_uplister())
     osm = fetch_osm()
